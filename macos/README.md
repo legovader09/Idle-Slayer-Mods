@@ -58,12 +58,13 @@ After a game update, run `macos/update-libraries.sh` to refresh the DLLs in `Lib
 Tested on one Apple silicon Mac with macOS 27.2.1, Idle Slayer 7.4.4 from Steam and the patched MelonLoader 0.7.5:
 
 - MelonLoader starts and generates its assemblies. With no mods, the game ran for a minute without problems.
-- `IdleSlayerMods.Common` loads, applies its patches and backs up the saves. The game ran for just over a minute with it.
+- `IdleSlayerMods.Common` loads when the game is started from Steam, applies its patches, backs up the saves and reaches the game itself. Quitting normally worked.
+- The "Mods Core" label on the title screen is clear of the screen edge and the game version at three window shapes, according to positions logged from the game.
 - All the mods in the solution compile against the libraries generated from the Mac game.
 
 Not tested yet:
 
 - Gameplay with any mod, and loading any mod other than `IdleSlayerMods.Common`.
-- Starting the patched version from Steam. The tests ran the launch script directly.
-- Quitting normally with a mod installed. The game crashed in Unity's graphics thread when it was force-quit with the core mod loaded. The cause is not known.
 - Intel Macs.
+
+Known issue: the game sometimes crashes when it is stopped with a kill signal while the core mod is loaded. The cause is not known.
