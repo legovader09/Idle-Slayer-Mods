@@ -26,6 +26,8 @@ public class MapRestorer : MonoBehaviour
 
     public void Start()
     {
+        // The handler is static and stays subscribed, so don't add it twice after a reload
+        ChangeMapPatch.OnChangeMap -= OnChangeMap;
         ChangeMapPatch.OnChangeMap += OnChangeMap;
     }
 
@@ -69,7 +71,13 @@ public class MapRestorer : MonoBehaviour
     }
 
     /// Save current map to last map on destroy to avoid portal showing up on next boot
-    public void OnDestroy() => ChangeMap(_mapController.selectedMap);
+    public void OnDestroy()
+    {
+        // Replaced after another save was loaded: this controller still has the old save's map
+        if (_mapController != MapController.instance) return;
+
+        ChangeMap(_mapController.selectedMap);
+    }
 
     private static void OnChangeMap(Map map) => ChangeMap(map);
 }

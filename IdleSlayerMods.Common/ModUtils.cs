@@ -25,32 +25,21 @@ public static class ModUtils
     /// </summary>
     public static bool DebugMode => Plugin.Settings.DebugMode.Value;
     
+    private static readonly Dictionary<Type, GameObject> RegisteredObjects = new();
+
     // ReSharper disable once UnusedMethodReturnValue.Global
     /// <summary>
-    /// Registers the unity component to the scene
+    /// Registers the unity component to the scene and keeps it when changing scenes.
+    /// Registering the same component again replaces the previous one.
     /// </summary>
     /// <typeparam name="T">GameObject</typeparam>
     /// <returns>The registered GameObject</returns>
-    public static GameObject RegisterComponent<T>() where T : Component
-    {
-        ClassInjector.RegisterTypeInIl2Cpp<T>();
-        var obj = new GameObject(typeof(T).Name);
-        var component = obj.AddComponent<T>();
-        
-        if (component == null)
-        {
-            Plugin.Logger.Error($"Failed to add component {typeof(T).Name}");
-            Object.Destroy(obj);
-            return null;
-        }
-        
-        Object.DontDestroyOnLoad(obj);
-        return obj;
-    }
+    public static GameObject RegisterComponent<T>() where T : Component => RegisterComponent<T>(true);
     
     // ReSharper disable once UnusedMethodReturnValue.Global
     /// <summary>
-    /// Registers the unity component to the scene
+    /// Registers the unity component to the scene.
+    /// Registering the same component again replaces the previous one.
     /// </summary>
     /// <param name="dontDestroy">Should the GameObject be destroyed when changing scenes?</param>
     /// <typeparam name="T">GameObject</typeparam>
@@ -58,6 +47,13 @@ public static class ModUtils
     public static GameObject RegisterComponent<T>(bool dontDestroy) where T : Component
     {
         ClassInjector.RegisterTypeInIl2Cpp<T>();
+
+        // Loading another save reloads the Game scene, so mods register their components again. A kept component
+        // from before the reload would go on running with destroyed objects, alongside the new one.
+        // It is destroyed immediately so that it is gone before the new component's Awake runs.
+        if (RegisteredObjects.Remove(typeof(T), out var previous) && previous)
+            Object.DestroyImmediate(previous);
+
         var obj = new GameObject(typeof(T).Name);
         var component = obj.AddComponent<T>();
         
@@ -72,6 +68,8 @@ public static class ModUtils
         {
             Object.DontDestroyOnLoad(obj);
         }
+
+        RegisteredObjects[typeof(T)] = obj;
         return obj;
     }
     
