@@ -15,3 +15,13 @@ internal static class PopupOptionsReloadValuesPatch
     // ReSharper disable once InconsistentNaming
     private static bool Prefix(PopupOptions __instance) => __instance == null || __instance.name != ConfigWindow.PopupName;
 }
+
+/// <summary>
+/// PopupOptions.Update also uses the original controls, so in the clone it throws on every frame.
+/// </summary>
+[HarmonyPatch(typeof(PopupOptions), "Update")]
+internal static class PopupOptionsUpdatePatch
+{
+    // ReSharper disable once InconsistentNaming
+    private static bool Prefix(PopupOptions __instance) => __instance == null || __instance.name != ConfigWindow.PopupName;
+}
