@@ -38,5 +38,15 @@
 
         <Copy SourceFiles="@(MainFiles)" DestinationFolder="$(ModLoaderModsDir)" SkipUnchangedFiles="True" ContinueOnError="True" Condition="'$(LocalAppData)' != ''" />
         <Copy SourceFiles="@(CustomFiles)" DestinationFolder="$(ManagerModsDir)" SkipUnchangedFiles="True" ContinueOnError="True" Condition="'$(LocalAppData)' != ''" />
+
+        <!-- macOS: copy straight into the game's Mods folder, only if MelonLoader is installed there.
+             Override the location with -p:IdleSlayerGameDir="/path/to/Idle Slayer". -->
+        <PropertyGroup Condition="$([MSBuild]::IsOSPlatform('OSX'))">
+            <IdleSlayerGameDir Condition="'$(IdleSlayerGameDir)' == ''">$(HOME)/Library/Application Support/Steam/steamapps/common/Idle Slayer</IdleSlayerGameDir>
+            <MacMelonLoaderInstalled Condition="Exists('$(IdleSlayerGameDir)/MelonLoader')">true</MacMelonLoaderInstalled>
+        </PropertyGroup>
+
+        <Copy SourceFiles="@(MainFiles)" DestinationFolder="$(IdleSlayerGameDir)/Mods" SkipUnchangedFiles="True" ContinueOnError="True" Condition="'$(MacMelonLoaderInstalled)' == 'true'" />
+        <Message Importance="high" Text="$(AssemblyName) was not installed: no MelonLoader folder in $(IdleSlayerGameDir)" Condition="$([MSBuild]::IsOSPlatform('OSX')) And '$(MacMelonLoaderInstalled)' != 'true'" />
     </Target>
 </Project>
