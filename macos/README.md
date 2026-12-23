@@ -1,13 +1,38 @@
 # Running the mods on macOS
 
-> **Status: experimental.** The mods build for macOS, but they have not been tested in the Mac game yet.
+> **Status: experimental.** On Apple silicon, the core mod loads in the Mac game, but only with a patched MelonLoader. Stock MelonLoader 0.7.5 crashes this game at startup. See [what has been tested](#what-has-been-tested).
 
 ## Requirements
 
 - **Idle Slayer from Steam.** The App Store version is an iPhone and iPad app, and MelonLoader cannot load into it.
-- **[MelonLoader](https://github.com/LavaGang/MelonLoader/releases) 0.7.4 or newer**, the first version with Apple silicon support. Use `MelonLoader.MacOS.arm64.zip` on Apple silicon or `MelonLoader.MacOS.x64.zip` on Intel, and extract it into the game folder, next to the `.app`:
+- **[MelonLoader 0.7.5](https://github.com/LavaGang/MelonLoader/releases/tag/v0.7.5).** Extract `MelonLoader.MacOS.arm64.zip` into the game folder, next to the `.app`, then patch it as described below:
   `~/Library/Application Support/Steam/steamapps/common/Idle Slayer`
-- **[.NET SDK 10](https://dotnet.microsoft.com/download/dotnet/10.0)** to build the mods. Older SDKs cannot compile the C# 14 code in `IdleSlayerMods.Common`.
+  The patch is for Apple silicon only. Intel Macs (`MelonLoader.MacOS.x64.zip`) have not been tested.
+- **[.NET SDK 10](https://dotnet.microsoft.com/download/dotnet/10.0)** to build the mods and the MelonLoader patch. Older SDKs cannot compile the C# 14 code in `IdleSlayerMods.Common`.
+
+## Patch MelonLoader (Apple silicon)
+
+[`melonloader-0.7.5-osx-arm64.patch`](melonloader-0.7.5-osx-arm64.patch) fixes the startup crash. It reuses parts of Igorchk's [MelonLoader pull request 1231](https://github.com/LavaGang/MelonLoader/pull/1231). Run these from the root of this repository, with the game closed:
+
+```bash
+PATCH="$PWD/macos/melonloader-0.7.5-osx-arm64.patch"
+GAME="$HOME/Library/Application Support/Steam/steamapps/common/Idle Slayer"
+
+git clone --branch v0.7.5 https://github.com/LavaGang/MelonLoader.git ../MelonLoader-macos
+cd ../MelonLoader-macos
+git apply "$PATCH"
+for project in MelonLoader/MelonLoader.csproj Dependencies/Il2CppAssemblyGenerator/Il2CppAssemblyGenerator.csproj; do
+    dotnet build "$project" -c Release -f net6 -p:Platform=arm64 -p:ForceRID=osx-arm64 -p:Version=0.7.5 "-p:SolutionDir=$PWD/"
+done
+
+# Replace the two changed DLLs, keeping each original next to it as .orig
+for dll in net6/MelonLoader.dll Dependencies/Il2CppAssemblyGenerator/Il2CppAssemblyGenerator.dll; do
+    cp -n "$GAME/MelonLoader/$dll" "$GAME/MelonLoader/$dll.orig"
+    cp "Output/Release/osx-arm64/MelonLoader/$dll" "$GAME/MelonLoader/$dll"
+done
+```
+
+To undo this, copy each `.orig` file back over its DLL. Reinstalling MelonLoader also removes the patch.
 
 ## Install
 
@@ -27,3 +52,18 @@ After a game update, run `macos/update-libraries.sh` to refresh the DLLs in `Lib
 - The log is `MelonLoader/Latest.log` in the game folder.
 - To play without mods, clear the launch option in Steam.
 - `Patched 0 method(s)` under "Applying Caller Patches" is expected on Apple silicon, because that scan only understands x86 code.
+
+## What has been tested
+
+Tested on one Apple silicon Mac with macOS 27.2.1, Idle Slayer 7.4.4 from Steam and the patched MelonLoader 0.7.5:
+
+- MelonLoader starts and generates its assemblies. With no mods, the game ran for a minute without problems.
+- `IdleSlayerMods.Common` loads, applies its patches and backs up the saves. The game ran for just over a minute with it.
+- All the mods in the solution compile against the libraries generated from the Mac game.
+
+Not tested yet:
+
+- Gameplay with any mod, and loading any mod other than `IdleSlayerMods.Common`.
+- Starting the patched version from Steam. The tests ran the launch script directly.
+- Quitting normally with a mod installed. The game crashed in Unity's graphics thread when it was force-quit with the core mod loaded. The cause is not known.
+- Intel Macs.
