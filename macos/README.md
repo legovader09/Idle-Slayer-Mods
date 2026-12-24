@@ -1,6 +1,6 @@
 # Running the mods on macOS
 
-> **Status: experimental.** On Apple silicon, the core mod loads in the Mac game, but only with a patched MelonLoader. Stock MelonLoader 0.7.5 crashes this game at startup. See [what has been tested](#what-has-been-tested).
+> **Status: experimental.** On Apple silicon, the mods work in the Mac game, but only with a patched MelonLoader. Stock MelonLoader 0.7.5 crashes this game at startup. See [what has been tested](#what-has-been-tested).
 
 ## Requirements
 
@@ -61,10 +61,13 @@ Tested on one Apple silicon Mac with macOS 27.2.1, Idle Slayer 7.4.4 from Steam 
 - `IdleSlayerMods.Common` loads when the game is started from Steam, applies its patches, backs up the saves and reaches the game itself. Quitting normally worked.
 - The "Mods Core" label on the title screen is clear of the screen edge and the game version at three window shapes, according to positions logged from the game.
 - All the mods in the solution compile against the libraries generated from the Mac game.
+- `BonusStageCompleter` loads and reaches the title screen.
+- `AutoBoost`, `DoorPuzzleSkip`, `GameSpeedChanger`, `IdleConfig`, `OneHitBossFights`, `RestoreLastMap` and `RevealMimics` have been used together in normal play, with no mod errors in the log of the longest session. Not every feature of each mod was checked.
 
 Not tested yet:
 
-- Gameplay with any mod, and loading any mod other than `IdleSlayerMods.Common`.
+- Gameplay with `BonusStageCompleter`, and loading `PathBuilder`.
+- Loading another save while the game is running, since the fix for old components being kept.
 - Intel Macs.
 
 Known issue: the game sometimes crashes when it is stopped with a kill signal while the core mod is loaded. The cause is not known.
