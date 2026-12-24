@@ -47,7 +47,7 @@
 
   <ItemGroup>
     <None Remove="Assets\banner.png" />
-    <AdditionalFiles Include="Assets\banner.png">
+    <AdditionalFiles Include="Assets\Banner.png" Link="Assets\banner.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </AdditionalFiles>
     <None Remove="Assets\manifest.json" />

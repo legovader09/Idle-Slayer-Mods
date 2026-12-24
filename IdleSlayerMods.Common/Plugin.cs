@@ -1,4 +1,5 @@
-﻿using HarmonyLib;
+﻿using System.Reflection;
+using HarmonyLib;
 using IdleSlayerMods.Common;
 using IdleSlayerMods.Common.Data;
 using IdleSlayerMods.Common.Extensions;
@@ -69,24 +70,15 @@ public class Plugin : MelonMod
 
         Logger.Msg("Applying AntiSplashScreen Patches...");
         var antiSplashScreenPrefix = new HarmonyMethod(typeof(AntiSplashScreenPatch).GetMethod(nameof(AntiSplashScreenPatch.SplashScreenPrefix)));
-        foreach (var method in AntiSplashScreenPatch.GetTargetMethods())
-        {
-            harmony.Patch(method, prefix: antiSplashScreenPrefix);
-        }
+        PatchAll(harmony, AntiSplashScreenPatch.GetTargetMethods(), antiSplashScreenPrefix);
 
         Logger.Msg("Applying PlayerInventory Patches...");
         var playerInventoryPrefix = new HarmonyMethod(typeof(PlayerInventoryPatch).GetMethod(nameof(PlayerInventoryPatch.PlayerInventoryPrefix)));
-        foreach (var method in PlayerInventoryPatch.GetTargetMethods())
-        {
-            harmony.Patch(method, prefix: playerInventoryPrefix);
-        }
+        PatchAll(harmony, PlayerInventoryPatch.GetTargetMethods(), playerInventoryPrefix);
 
         Logger.Msg("Applying Caller Patches...");
         var callerPrefix = new HarmonyMethod(typeof(CallerPatches).GetMethod(nameof(CallerPatches.HookPrefix)));
-        foreach (var method in CallerPatches.GetTargetMethods())
-        {
-            harmony.Patch(method, prefix: callerPrefix);
-        }
+        PatchAll(harmony, CallerPatches.GetTargetMethods(), callerPrefix);
 
         if (Settings != null && Settings.CreateBackups.Value)
         {
@@ -94,6 +86,29 @@ public class Plugin : MelonMod
             ModUtils.CreateGameBackup();
             Logger.Msg($"---Backups Created---");
         }
+    }
+
+    // Patches each method on its own, so one that is missing or cannot be detoured on this platform
+    // (macOS builds are compiled differently from Windows ones) does not stop the rest of the mod loading.
+    private static void PatchAll(HarmonyLib.Harmony harmony, IEnumerable<MethodBase> methods, HarmonyMethod prefix)
+    {
+        var patched = 0;
+        foreach (var method in methods)
+        {
+            if (method == null) continue; // Already logged by AntiSplashScreenHelper.ProcessMethod
+            try
+            {
+                harmony.Patch(method, prefix: prefix);
+                patched++;
+            }
+            catch (Exception ex)
+            {
+                Logger.Error($"Failed to patch {method.FullDescription()}: {ex.Message}");
+            }
+        }
+
+        // The caller scan only understands x86 code, so finding none is expected on Apple silicon.
+        Logger.Msg($"Patched {patched} method(s)");
     }
 
     private static void InitializeSilverRandomBoxFix()

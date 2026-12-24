@@ -6,6 +6,8 @@ Repository for mods that I have created for the game Idle Slayer.
 
 Please visit the [Idle Slayer Modding Hub](https://idleslayermoddinghub.netlify.app) website for instructions.
 
+On a Mac, see [Running the mods on macOS](macos/README.md) (experimental).
+
 ## Mod Making & Idle Slayer Core
 
 If you are a mod developer and want to make use of the idle slayer core library, feel free to check out the [core mod documentation](IdleSlayerMods.Common/README.md) or the [core mod template](ModTemplate/README.md).

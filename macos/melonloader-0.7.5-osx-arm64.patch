@@ -1,0 +1,1078 @@
+Make MelonLoader 0.7.5 start Idle Slayer 7.4.4 on Apple silicon.
+
+Applies to https://github.com/LavaGang/MelonLoader at tag v0.7.5 (Apache-2.0).
+See macos/README.md for how to build and install it.
+
+Parts of this are reused from Igorchk's pull request 1231,
+https://github.com/LavaGang/MelonLoader/pull/1231:
+- the Mach-O symbol reader and the GameAssembly symbol lookup
+- the Il2CppInterop hook fix for macOS
+- the checks that refuse hooks on functions too small for the arm64 patch
+
+Added here:
+- read function boundaries from LC_FUNCTION_STARTS, because the game is stripped
+- find Il2CppInterop's hook targets by following branches from exported functions
+- cover the GetTypeInfoFromTypeDefinitionIndex hook
+- hook the function il2cpp_resolve_icall branches to, not the 4-byte export
+- run chmod on the extracted Cpp2IL instead of its deleted zip
+
+diff --git a/Dependencies/Il2CppAssemblyGenerator/Packages/Cpp2IL.cs b/Dependencies/Il2CppAssemblyGenerator/Packages/Cpp2IL.cs
+index 3be0e837..9bec67b4 100644
+--- a/Dependencies/Il2CppAssemblyGenerator/Packages/Cpp2IL.cs
++++ b/Dependencies/Il2CppAssemblyGenerator/Packages/Cpp2IL.cs
+@@ -157,12 +157,12 @@ namespace MelonLoader.Il2CppAssemblyGenerator.Packages
+             if (!processed)
+                 return false;
+ 
+-            var process = Process.Start("chmod", $"+x \"{FilePath}\"");
++            var process = Process.Start("chmod", $"+x \"{ExeFilePath}\"");
+             process?.WaitForExit();
+             if (process?.ExitCode != 0)
+             {
+                 Core.Logger.Error($"Failed to set the needed permissions on Cpp2IL, please run the following command " +
+-                                  $"and try again: chmod +x {FilePath}");
++                                  $"and try again: chmod +x {ExeFilePath}");
+                 return false;
+             }
+             return true;
+diff --git a/MelonLoader/Core.cs b/MelonLoader/Core.cs
+index d0db0c94..ba5bf8f0 100644
+--- a/MelonLoader/Core.cs
++++ b/MelonLoader/Core.cs
+@@ -154,6 +154,9 @@ namespace MelonLoader
+             //Fixes.Il2CppInterop.Il2CppInteropIl2CppObjectBaseFix.Install();
+             Fixes.Il2CppInterop.Il2CppInteropInjectorHelpersSetupFix.Install();
+             Fixes.Il2CppInterop.Il2CppInteropGetFieldDefaultValueFix.Install();
++#if OSX && ARM64
++            Fixes.Il2CppInterop.Il2CppInteropMacOSSymbolHooksFix.Install();
++#endif
+             Fixes.Il2CppInterop.Il2CppICallInjector.Install();
+ 
+ #endif
+diff --git a/MelonLoader/Fixes/Il2CppInterop/Il2CppICallInjector.cs b/MelonLoader/Fixes/Il2CppInterop/Il2CppICallInjector.cs
+index 804ab7ce..1d11fe99 100644
+--- a/MelonLoader/Fixes/Il2CppInterop/Il2CppICallInjector.cs
++++ b/MelonLoader/Fixes/Il2CppInterop/Il2CppICallInjector.cs
+@@ -59,6 +59,14 @@ namespace MelonLoader.Fixes.Il2CppInterop
+                 if (il2cpp_add_internal_call == null)
+                     throw new Exception($"Failed to get {nameof(il2cpp_add_internal_call)} Native Export");
+ 
++#if OSX && ARM64
++                // The export is a single 4-byte branch, too small for Dobby's 16-byte patch, so hook the function it jumps to
++                IntPtr resolveTarget = MelonLoader.NativeUtils.MachOParser.GameAssemblySymbols.GetPatchableTarget(il2cpp_resolve_icall);
++                if (resolveTarget == IntPtr.Zero)
++                    throw new Exception($"No patchable function found for {nameof(il2cpp_resolve_icall)}");
++                il2cpp_resolve_icall = resolveTarget;
++#endif
++
+                 MelonDebug.Msg("Patching il2cpp_resolve_icall...");
+                 il2cpp_resolve_icall_detour = il2cpp_resolve_icall_Detour;
+                 IntPtr detourPtr = Marshal.GetFunctionPointerForDelegate(il2cpp_resolve_icall_detour);
+diff --git a/MelonLoader/Fixes/Il2CppInterop/Il2CppInteropMacOSSymbolHooksFix.cs b/MelonLoader/Fixes/Il2CppInterop/Il2CppInteropMacOSSymbolHooksFix.cs
+new file mode 100644
+index 00000000..af2e9517
+--- /dev/null
++++ b/MelonLoader/Fixes/Il2CppInterop/Il2CppInteropMacOSSymbolHooksFix.cs
+@@ -0,0 +1,176 @@
++#if NET6_0_OR_GREATER && OSX && ARM64
++
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using System.Reflection;
++using System.Runtime.InteropServices;
++using HarmonyLib;
++using Il2CppInterop.Runtime.Injection;
++using MelonLoader.NativeUtils.MachOParser;
++
++namespace MelonLoader.Fixes.Il2CppInterop
++{
++    // Il2CppInterop finds the native functions it hooks for class injection by following jumps with its
++    // x86-only xref scanner, which finds nothing in ARM64 code. GameAssembly on macOS keeps its local
++    // symbol table, so we resolve those functions by their mangled names instead
++    internal static class Il2CppInteropMacOSSymbolHooksFix
++    {
++        private const string HooksNamespace = "Il2CppInterop.Runtime.Injection.Hooks.";
++        private const string ClassInitSymbol = "__ZN6il2cpp2vm5Class4InitEP11Il2CppClass";
++
++        // Hook type -> mangled target. GenericMethod_GetMethod_Hook is deliberately absent: its detour takes
++        // (Il2CppGenericMethod*, bool), which doesn't match the 1-param GetMethod overload in Unity 6 builds
++        private static readonly Dictionary<string, string> HookSymbols = new()
++        {
++            [HooksNamespace + "GenericMethod_GetMethod_Unity6_Hook"] = "__ZN6il2cpp8metadata13GenericMethod9GetMethodEPK10MethodInfoPK17Il2CppGenericInstS7_",
++            [HooksNamespace + "MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook"] = "__ZN6il2cpp2vm14GlobalMetadata34GetTypeInfoFromTypeDefinitionIndexEi",
++            [HooksNamespace + "Class_GetFieldDefaultValue_Hook"] = "__ZN6il2cpp2vm5Class20GetFieldDefaultValueEPK9FieldInfoPPK10Il2CppType",
++            [HooksNamespace + "Class_FromIl2CppType_Hook"] = "__ZN6il2cpp2vm5Class14FromIl2CppTypeEPK10Il2CppTypeb",
++            [HooksNamespace + "Class_FromName_Hook"] = "__ZN6il2cpp2vm5Class8FromNameEPK11Il2CppImagePKcS6_",
++        };
++
++        private static readonly Dictionary<string, Func<IntPtr>> BranchLookups = new()
++        {
++            [ClassInitSymbol] = GameAssemblyBranchResolver.ClassInit,
++            [HookSymbols[HooksNamespace + "GenericMethod_GetMethod_Unity6_Hook"]] = GameAssemblyBranchResolver.GenericMethodGetMethod,
++            [HookSymbols[HooksNamespace + "MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook"]] = GameAssemblyBranchResolver.GetTypeInfoFromTypeDefinitionIndex,
++            [HookSymbols[HooksNamespace + "Class_GetFieldDefaultValue_Hook"]] = GameAssemblyBranchResolver.ClassGetFieldDefaultValue,
++            [HookSymbols[HooksNamespace + "Class_FromIl2CppType_Hook"]] = GameAssemblyBranchResolver.ClassFromIl2CppType,
++            [HookSymbols[HooksNamespace + "Class_FromName_Hook"]] = GameAssemblyBranchResolver.ClassFromName,
++        };
++
++        private static Dictionary<string, IntPtr> _resolved;
++        private static FieldInfo _classInitField;
++
++        internal static void Install()
++        {
++            try
++            {
++                Type thisType = typeof(Il2CppInteropMacOSSymbolHooksFix);
++                Assembly runtimeAssembly = typeof(ClassInjector).Assembly;
++
++                Type injectorType = runtimeAssembly.GetType("Il2CppInterop.Runtime.Injection.InjectorHelpers", false);
++                if (injectorType == null)
++                    throw new Exception("Failed to get InjectorHelpers");
++
++                _classInitField = injectorType.GetField("ClassInit", BindingFlags.NonPublic | BindingFlags.Static);
++                if (_classInitField == null)
++                    throw new Exception("Failed to get InjectorHelpers.ClassInit");
++
++                MethodInfo setupMethod = injectorType.GetMethod("Setup", BindingFlags.NonPublic | BindingFlags.Static);
++                if (setupMethod == null)
++                    throw new Exception("Failed to get InjectorHelpers.Setup");
++
++                MelonDebug.Msg("Patching Il2CppInterop InjectorHelpers.Setup for macOS symbol resolution...");
++                Core.HarmonyInstance.Patch(setupMethod,
++                    new HarmonyMethod(thisType.GetMethod(nameof(Setup_Prefix), BindingFlags.NonPublic | BindingFlags.Static)));
++
++                HarmonyMethod findTargetPrefix = new(thisType.GetMethod(nameof(FindTargetMethod_Prefix), BindingFlags.NonPublic | BindingFlags.Static));
++                foreach (string hookTypeName in HookSymbols.Keys)
++                {
++                    Type hookType = runtimeAssembly.GetType(hookTypeName, false);
++                    if (hookType == null)
++                        throw new Exception($"Failed to get {hookTypeName}");
++
++                    MethodInfo findTargetMethod = hookType.GetMethod("FindTargetMethod", BindingFlags.Public | BindingFlags.Instance);
++                    if (findTargetMethod == null)
++                        throw new Exception($"Failed to get {hookTypeName}.FindTargetMethod");
++
++                    MelonDebug.Msg($"Patching {hookType.Name}.FindTargetMethod...");
++                    Core.HarmonyInstance.Patch(findTargetMethod, findTargetPrefix);
++                }
++            }
++            catch (Exception e)
++            {
++                MelonLogger.Error(e);
++            }
++        }
++
++        // Setup only looks for Class::Init when ClassInit is unset, so providing it here skips FindClassInit's scanner
++        private static void Setup_Prefix()
++        {
++            if (_classInitField.GetValue(null) != null)
++                return;
++
++            IntPtr classInit = Resolve(ClassInitSymbol);
++            if (classInit == IntPtr.Zero)
++                return;
++
++            _classInitField.SetValue(null, Marshal.GetDelegateForFunctionPointer(classInit, _classInitField.FieldType));
++            MelonDebug.Msg($"Using Class::Init from GameAssembly symbols: 0x{classInit:X}");
++        }
++
++        private static bool FindTargetMethod_Prefix(object __instance, ref IntPtr __result)
++        {
++            if (!HookSymbols.TryGetValue(__instance.GetType().FullName, out string symbol))
++                return true;
++
++            IntPtr target = Resolve(symbol);
++            if (target == IntPtr.Zero)
++                return true; // fall back to Il2CppInterop's own lookup
++
++            MelonDebug.Msg($"Using {__instance.GetType().Name} target from GameAssembly symbols: 0x{target:X}");
++            __result = target;
++            return false;
++        }
++
++        private static IntPtr Resolve(string symbol)
++        {
++            _resolved ??= ResolveAll();
++            return _resolved.TryGetValue(symbol, out IntPtr address) ? address : IntPtr.Zero;
++        }
++
++        private static Dictionary<string, IntPtr> ResolveAll()
++        {
++            var resolved = new Dictionary<string, IntPtr>();
++            try
++            {
++                Dictionary<string, IntPtr> addresses = GameAssemblySymbols.Resolve(HookSymbols.Values.Append(ClassInitSymbol).ToList());
++
++                // Stripped builds have no local symbols, so find whatever is missing by following branches from exports
++                foreach (var pair in BranchLookups)
++                {
++                    if (addresses.ContainsKey(pair.Key))
++                        continue;
++                    IntPtr address = pair.Value();
++                    if (address != IntPtr.Zero)
++                        addresses[pair.Key] = address;
++                }
++
++                // Class::Init is only called, never patched, so it doesn't need to be a patchable function
++                if (addresses.TryGetValue(ClassInitSymbol, out IntPtr classInit))
++                {
++                    resolved[ClassInitSymbol] = classInit;
++                    MelonDebug.Msg($"Resolved {ClassInitSymbol} -> 0x{classInit:X}");
++                }
++                else
++                    MelonLogger.Warning($"{ClassInitSymbol} not found in GameAssembly, falling back to Il2CppInterop's lookup");
++
++                foreach (string symbol in HookSymbols.Values)
++                {
++                    if (!addresses.TryGetValue(symbol, out IntPtr address))
++                    {
++                        MelonLogger.Warning($"{symbol} not found in GameAssembly, falling back to Il2CppInterop's lookup");
++                        continue;
++                    }
++
++                    IntPtr target = GameAssemblySymbols.GetPatchableTarget(address);
++                    if (target == IntPtr.Zero)
++                        continue;
++
++                    resolved[symbol] = target;
++                    MelonDebug.Msg(target == address
++                        ? $"Resolved {symbol} -> 0x{address:X}"
++                        : $"Resolved {symbol} -> 0x{address:X} (branch thunk, using its target 0x{target:X})");
++                }
++            }
++            catch (Exception e)
++            {
++                MelonLogger.Error("Failed to resolve Il2CppInterop hook targets from GameAssembly's symbol table", e);
++            }
++            return resolved;
++        }
++    }
++}
++#endif
+diff --git a/MelonLoader/InternalUtils/BootstrapInterop.cs b/MelonLoader/InternalUtils/BootstrapInterop.cs
+index a80a0be9..722a4930 100644
+--- a/MelonLoader/InternalUtils/BootstrapInterop.cs
++++ b/MelonLoader/InternalUtils/BootstrapInterop.cs
+@@ -5,6 +5,9 @@ using System.Runtime.InteropServices;
+ #if NET6_0_OR_GREATER
+ using MelonLoader.CoreClrUtils;
+ #endif
++#if OSX && ARM64 && NET6_0_OR_GREATER
++using MelonLoader.NativeUtils.MachOParser;
++#endif
+ 
+ namespace MelonLoader.InternalUtils;
+ 
+@@ -71,6 +74,31 @@ internal static unsafe class BootstrapInterop
+ 
+     internal static unsafe void NativeHookAttachDirect(nint target, nint detour)
+     {
++#if OSX && ARM64 && NET6_0_OR_GREATER
++        // Dobby's ARM64 patch is 16 bytes, so on a smaller GameAssembly function it would overwrite the start of the
++        // next one (Btd6Player.Save, 12 bytes, broke Btd6Player.Sync this way). Such hooks are refused, leaving target
++        // pointing at the unhooked function. Dobby's near-branch mode would patch only 4 bytes, but on macOS it claims
++        // zero-filled memory inside existing mappings (IL2CPP's GC heap) for its trampolines and makes it read-only
++        nint function = *(nint*)target;
++        long space = MelonUtils.IsGameIl2Cpp() ? GameAssemblySymbols.GetSpaceBeforeNextFunction(function) : -1;
++        if (space >= 0 && space < GameAssemblySymbols.MinPatchSize)
++        {
++            MelonLogger.Warning($"Refusing to patch {GameAssemblySymbols.DescribeFunction(function)} because it is too small for an ARM64 detour ({space} bytes, the patch needs {GameAssemblySymbols.MinPatchSize}). Calls from game code will run the unpatched method");
++            return;
++        }
++
++        // Dobby's CodePatch on macOS copies the one page holding the start of the patch into a scratch page, writes the
++        // patch there and remaps it, so a patch that runs into the next page writes past the end of the scratch page
++        // (a SIGSEGV in memmove; AbilityChoice hit one 8 bytes before a page boundary) and the next page is never
++        // patched. Hooks whose patch would cross a page boundary are refused the same way
++        long pageOffset = function & (Environment.SystemPageSize - 1);
++        if (pageOffset > Environment.SystemPageSize - GameAssemblySymbols.MinPatchSize)
++        {
++            MelonLogger.Warning($"Refusing to patch {GameAssemblySymbols.DescribeFunction(function)} because its ARM64 detour would cross a memory page boundary, which Dobby can't write on macOS. Calls from game code will run the unpatched method");
++            return;
++        }
++#endif
++
+         Library.NativeHookAttach((nint*)target, detour);
+     }
+ 
+diff --git a/MelonLoader/NativeUtils/MachOParser/GameAssemblyBranchResolver.cs b/MelonLoader/NativeUtils/MachOParser/GameAssemblyBranchResolver.cs
+new file mode 100644
+index 00000000..f512c6aa
+--- /dev/null
++++ b/MelonLoader/NativeUtils/MachOParser/GameAssemblyBranchResolver.cs
+@@ -0,0 +1,169 @@
++#if OSX && ARM64 && NET6_0_OR_GREATER
++using System;
++using System.Collections.Generic;
++using MelonLoader.Utils;
++
++namespace MelonLoader.NativeUtils.MachOParser
++{
++    // Finds the IL2CPP runtime functions Il2CppInterop hooks in a GameAssembly.dylib that has no local symbols, by
++    // following ARM64 branches from exported functions. Every step is checked, and anything unexpected gives
++    // IntPtr.Zero instead of a guess. Shapes verified against Unity 6000.3.28f1.
++    internal static unsafe class GameAssemblyBranchResolver
++    {
++        private const int MaxFunctionInstructions = 512;
++        private const uint MovW1One = 0x52800021;  // mov w1, #1
++        private const uint MovX2Zero = 0xD2800002; // mov x2, #0
++        private const uint CmnW0One = 0x3100041F;  // cmn w0, #1
++        private const uint AddX1SpMask = 0xFFC003FF;
++        private const uint AddX1Sp = 0x910003E1;   // add x1, sp, #imm
++
++        // Class::FromName(image, namespace, name): the export is only a branch to it
++        internal static IntPtr ClassFromName()
++            => FollowBranches(Export("il2cpp_class_from_name"));
++
++        // Class::FromIl2CppType(type, throwOnError): the export is "mov w1, #1; b Class::FromIl2CppType"
++        internal static IntPtr ClassFromIl2CppType()
++        {
++            uint* code = (uint*)Export("il2cpp_class_from_il2cpp_type");
++            return code != null && code[0] == MovW1One ? FollowBranches(BranchTarget(code + 1, false)) : IntPtr.Zero;
++        }
++
++        // Class::Init is the first call in Field::StaticGetValueInternal. It must test the same "initialized" flag as
++        // il2cpp_class_is_inited, whose first instruction computes that flag's address
++        internal static IntPtr ClassInit()
++        {
++            List<IntPtr> calls = StaticGetValueCalls();
++            uint* isInited = (uint*)Export("il2cpp_class_is_inited");
++            if (calls.Count < 2 || isInited == null)
++                return IntPtr.Zero;
++
++            uint* code = (uint*)FollowBranches(calls[0]);
++            for (int i = 0; i < 8; i++)
++                if (code[i] == isInited[0])
++                    return (IntPtr)code;
++            return IntPtr.Zero;
++        }
++
++        // Class::GetFieldDefaultValue(field, &type) is the second call in the same function (the literal field path)
++        internal static IntPtr ClassGetFieldDefaultValue()
++        {
++            List<IntPtr> calls = StaticGetValueCalls();
++            return calls.Count < 2 ? IntPtr.Zero : FollowBranches(calls[1]);
++        }
++
++        // GenericMethod::GetMethod(definition, classInst, methodInst) packs its arguments into an Il2CppGenericMethod
++        // and calls GetMethod(Il2CppGenericMethod*), which directly follows it. Object::GetVirtualMethod tail-calls a
++        // function that calls the latter too
++        internal static IntPtr GenericMethodGetMethod()
++        {
++            IntPtr getVirtualMethod = FollowBranches(Export("il2cpp_object_get_virtual_method"));
++            IntPtr genericVirtual = IntPtr.Zero;
++            foreach (IntPtr target in Branches(getVirtualMethod, false))
++                genericVirtual = target;
++
++            List<IntPtr> inner = Branches(genericVirtual, true);
++            if (inner.Count != 1)
++                return IntPtr.Zero;
++
++            long size = GameAssemblySymbols.GetSpaceBeforeNextFunction(genericVirtual);
++            IntPtr candidate = (IntPtr)((long)genericVirtual + size);
++            List<IntPtr> candidateCalls = Branches(candidate, true);
++            bool adjacent = (long)candidate + GameAssemblySymbols.GetSpaceBeforeNextFunction(candidate) == (long)inner[0];
++            return adjacent && candidateCalls.Count == 1 && candidateCalls[0] == inner[0] ? candidate : IntPtr.Zero;
++        }
++
++        // GlobalMetadata::GetTypeInfoFromTypeDefinitionIndex(index): il2cpp_image_get_class -> Image::GetType, which
++        // tail-calls GetTypeInfoFromHandle, which turns the handle into an index and tail-calls the target. The target
++        // starts by comparing its index with -1
++        internal static IntPtr GetTypeInfoFromTypeDefinitionIndex()
++        {
++            List<IntPtr> fromImage = Branches(FollowBranches(Export("il2cpp_image_get_class")), false);
++            if (fromImage.Count != 1)
++                return IntPtr.Zero;
++
++            List<IntPtr> fromHandle = Branches(FollowBranches(fromImage[0]), false);
++            if (fromHandle.Count != 1)
++                return IntPtr.Zero;
++
++            uint* code = (uint*)FollowBranches(fromHandle[0]);
++            for (int i = 0; i < 10; i++)
++                if (code[i] == CmnW0One)
++                    return (IntPtr)code;
++            return IntPtr.Zero;
++        }
++
++        // il2cpp_field_static_get_value -> Field::StaticGetValue ("mov x2, #0; b") -> Field::StaticGetValueInternal
++        private static List<IntPtr> StaticGetValueCalls()
++        {
++            uint* code = (uint*)FollowBranches(Export("il2cpp_field_static_get_value"));
++            if (code == null || code[0] != MovX2Zero)
++                return new List<IntPtr>();
++
++            IntPtr inner = BranchTarget(code + 1, false);
++            List<IntPtr> calls = Branches(inner, true, out List<IntPtr> sites);
++
++            // The second call must be passed a stack slot as its second argument (the type out parameter)
++            if (calls.Count >= 2)
++            {
++                uint* site = (uint*)sites[1];
++                if ((site[-1] & AddX1SpMask) != AddX1Sp && (site[-2] & AddX1SpMask) != AddX1Sp)
++                    return new List<IntPtr>();
++            }
++            return calls;
++        }
++
++        private static IntPtr Export(string name)
++        {
++            IntPtr handle = System.Runtime.InteropServices.NativeLibrary.Load(MelonEnvironment.Il2CppGameAssemblyPath);
++            return System.Runtime.InteropServices.NativeLibrary.TryGetExport(handle, name, out IntPtr address) ? address : IntPtr.Zero;
++        }
++
++        private static IntPtr FollowBranches(IntPtr address)
++        {
++            for (int hop = 0; hop < 3 && address != IntPtr.Zero; hop++)
++            {
++                IntPtr target = BranchTarget((uint*)address, false);
++                if (target == IntPtr.Zero)
++                    break;
++                address = target;
++            }
++            return address;
++        }
++
++        // The target of a B (or BL, when link is set) instruction, or IntPtr.Zero for anything else
++        private static IntPtr BranchTarget(uint* instruction, bool link)
++        {
++            if (instruction == null || (*instruction & 0xFC000000) != (link ? 0x94000000 : 0x14000000))
++                return IntPtr.Zero;
++            long offset = ((long)(*instruction & 0x03FFFFFF) << 38) >> 36;
++            return (IntPtr)((long)instruction + offset);
++        }
++
++        private static List<IntPtr> Branches(IntPtr function, bool link)
++            => Branches(function, link, out _);
++
++        // Targets of a function's calls (link) or of its branches that leave the function (tail calls)
++        private static List<IntPtr> Branches(IntPtr function, bool link, out List<IntPtr> sites)
++        {
++            var targets = new List<IntPtr>();
++            sites = new List<IntPtr>();
++            if (function == IntPtr.Zero)
++                return targets;
++
++            long size = GameAssemblySymbols.GetSpaceBeforeNextFunction(function);
++            uint* start = (uint*)function;
++            for (long i = 0; i < size / 4 && i < MaxFunctionInstructions; i++)
++            {
++                IntPtr target = BranchTarget(start + i, link);
++                if (target == IntPtr.Zero)
++                    continue;
++                if (!link && (long)target >= (long)function && (long)target < (long)function + size)
++                    continue;
++                targets.Add(target);
++                sites.Add((IntPtr)(start + i));
++            }
++            return targets;
++        }
++    }
++}
++#endif
+diff --git a/MelonLoader/NativeUtils/MachOParser/GameAssemblySymbols.cs b/MelonLoader/NativeUtils/MachOParser/GameAssemblySymbols.cs
+new file mode 100644
+index 00000000..df3919dc
+--- /dev/null
++++ b/MelonLoader/NativeUtils/MachOParser/GameAssemblySymbols.cs
+@@ -0,0 +1,200 @@
++#if OSX && ARM64 && NET6_0_OR_GREATER
++using System;
++using System.Collections.Generic;
++using System.Linq;
++using MelonLoader.Utils;
++
++namespace MelonLoader.NativeUtils.MachOParser
++{
++    // Symbol lookups and hook-safety checks for the loaded GameAssembly.dylib on macOS ARM64
++    internal static class GameAssemblySymbols
++    {
++        // Dobby's ARM64 inline patch (ldr x17, #8; br x17; .quad target)
++        internal const int MinPatchSize = 16;
++        private const int MaxBranchHops = 3;
++
++        // Exports used to compute the ASLR slide, checked against each other. il2cpp_init and
++        // il2cpp_runtime_invoke are avoided since the bootstrap redirects them through dlsym
++        private static readonly string[] AnchorExports = { "il2cpp_object_get_virtual_method", "il2cpp_class_from_name" };
++
++        private static long? _slide;
++        private static bool _slideFailed;
++        private static ulong[] _codeBoundaries;
++
++        // Returns the loaded address of each mangled name that exists in GameAssembly's symbol table
++        internal static Dictionary<string, IntPtr> Resolve(ICollection<string> symbols)
++        {
++            var resolved = new Dictionary<string, IntPtr>();
++            if (!TryGetSlide(out long slide))
++                return resolved;
++
++            foreach (var pair in MachOSymbolTable.FindSymbols(MelonEnvironment.Il2CppGameAssemblyPath, symbols))
++                resolved[pair.Key] = (IntPtr)((long)pair.Value + slide);
++            return resolved;
++        }
++
++        // Il2cpp exports and small wrappers often compile to a single tail-call branch, and a hook on one would
++        // overwrite the functions placed right after it. Follows up to MaxBranchHops unconditional branches and
++        // returns the final function, or IntPtr.Zero if fewer than MinPatchSize bytes remain before the next symbol.
++        internal static unsafe IntPtr GetPatchableTarget(IntPtr address)
++        {
++            if (!TryGetSlide(out long slide))
++                return IntPtr.Zero;
++
++            for (int hop = 0; hop < MaxBranchHops; hop++)
++            {
++                uint instruction = *(uint*)address;
++                if ((instruction & 0xFC000000) != 0x14000000) // B imm26
++                    break;
++
++                // Sign-extend imm26 and scale by 4
++                long offset = ((long)(instruction & 0x03FFFFFF) << 38) >> 36;
++                address = (IntPtr)((long)address + offset);
++            }
++
++            long available = GetBytesToNextSymbol((ulong)((long)address - slide));
++            if (available < MinPatchSize)
++            {
++                MelonLogger.Warning($"Refusing to hook 0x{address:X}: only {available} bytes before the next function, Dobby needs {MinPatchSize}");
++                return IntPtr.Zero;
++            }
++
++            return address;
++        }
++
++        // Bytes from a loaded code address to the next function in GameAssembly, or -1 when the address isn't in
++        // GameAssembly's code (another image, JIT code) or its symbols can't be read
++        internal static long GetSpaceBeforeNextFunction(IntPtr address)
++        {
++            if (!TryGetSlide(out long slide))
++                return -1;
++
++            ulong[] boundaries = CodeBoundaries;
++            ulong fileAddress = (ulong)((long)address - slide);
++            if (boundaries.Length == 0 || fileAddress < boundaries[0] || fileAddress >= boundaries[^1])
++                return -1;
++
++            return GetBytesToNextSymbol(fileAddress);
++        }
++
++        // A readable name for the function at a loaded address, for log messages
++        internal static string DescribeFunction(IntPtr address)
++        {
++            if (!TryGetSlide(out long slide))
++                return $"0x{address:X}";
++
++            // Only used for messages, so a failed lookup falls back to the address rather than failing the caller
++            string name;
++            try
++            {
++                name = MachOSymbolTable.FindSymbolName(MelonEnvironment.Il2CppGameAssemblyPath, (ulong)((long)address - slide));
++            }
++            catch (Exception)
++            {
++                name = null;
++            }
++            if (name == null)
++                return $"0x{address:X}";
++
++            // IL2CPP method symbols are _Type_Method_m<40 hex digit hash>
++            name = name.TrimStart('_');
++            int hash = name.LastIndexOf("_m", StringComparison.Ordinal);
++            if (hash > 0 && name.Length - hash == 42)
++                name = name.Substring(0, hash);
++            return $"{name} (0x{address:X})";
++        }
++
++        private static long GetBytesToNextSymbol(ulong fileAddress)
++        {
++            ulong[] boundaries = CodeBoundaries;
++
++            // Index of the first boundary strictly after the address
++            int index = Array.BinarySearch(boundaries, fileAddress + 1);
++            if (index < 0)
++                index = ~index;
++
++            // Outside __TEXT's code sections (or no symbol table): treat as unsafe
++            if (index == 0 || index >= boundaries.Length)
++                return 0;
++
++            return (long)(boundaries[index] - fileAddress);
++        }
++
++        // Read once. Every native hook asks for these, so a failure to read them is logged once and leaves the table
++        // empty, which makes every lookup "unknown" instead of throwing out of each hook attach
++        private static ulong[] CodeBoundaries
++        {
++            get
++            {
++                if (_codeBoundaries != null)
++                    return _codeBoundaries;
++
++                try
++                {
++                    _codeBoundaries = MachOSymbolTable.GetCodeBoundaries(MelonEnvironment.Il2CppGameAssemblyPath);
++                }
++                catch (Exception e)
++                {
++                    MelonLogger.Error("Failed to read function boundaries from GameAssembly's symbol table", e);
++                    _codeBoundaries = Array.Empty<ulong>();
++                }
++                return _codeBoundaries;
++            }
++        }
++
++        private static bool TryGetSlide(out long slide)
++        {
++            if (_slide.HasValue)
++            {
++                slide = _slide.Value;
++                return true;
++            }
++
++            slide = 0;
++            if (_slideFailed)
++                return false;
++
++            IntPtr handle = IntPtr.Zero;
++            try
++            {
++                // GameAssembly is already loaded; this only takes a reference for the export lookups, released below
++                string gameAssemblyPath = MelonEnvironment.Il2CppGameAssemblyPath;
++                handle = System.Runtime.InteropServices.NativeLibrary.Load(gameAssemblyPath);
++                Dictionary<string, ulong> fileAddresses = MachOSymbolTable.FindSymbols(gameAssemblyPath,
++                    AnchorExports.Select(x => "_" + x).ToList());
++
++                // The slide (loaded address - file address) has to agree across every anchor export
++                long? computed = null;
++                foreach (string export in AnchorExports)
++                {
++                    if (!fileAddresses.TryGetValue("_" + export, out ulong fileAddress))
++                        throw new Exception($"Anchor export {export} not found in GameAssembly's symbol table");
++                    if (!System.Runtime.InteropServices.NativeLibrary.TryGetExport(handle, export, out IntPtr loadedAddress))
++                        throw new Exception($"Anchor export {export} not found in the loaded GameAssembly");
++
++                    long exportSlide = (long)loadedAddress - (long)fileAddress;
++                    if (computed.HasValue && computed.Value != exportSlide)
++                        throw new Exception($"Inconsistent GameAssembly slide from {export}: 0x{exportSlide:X} vs 0x{computed.Value:X}");
++                    computed = exportSlide;
++                }
++
++                _slide = computed;
++                slide = computed.Value;
++                MelonDebug.Msg($"GameAssembly slide: 0x{slide:X}");
++                return true;
++            }
++            catch (Exception e)
++            {
++                MelonLogger.Error("Failed to compute GameAssembly's slide from its symbol table", e);
++                _slideFailed = true;
++                return false;
++            }
++            finally
++            {
++                if (handle != IntPtr.Zero)
++                    System.Runtime.InteropServices.NativeLibrary.Free(handle);
++            }
++        }
++    }
++}
++#endif
+diff --git a/MelonLoader/NativeUtils/MachOParser/MachOSymbolTable.cs b/MelonLoader/NativeUtils/MachOParser/MachOSymbolTable.cs
+new file mode 100644
+index 00000000..697710e8
+--- /dev/null
++++ b/MelonLoader/NativeUtils/MachOParser/MachOSymbolTable.cs
+@@ -0,0 +1,393 @@
++#if OSX && NET6_0_OR_GREATER
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.IO.MemoryMappedFiles;
++using System.Runtime.InteropServices;
++using System.Text;
++
++namespace MelonLoader.NativeUtils.MachOParser
++{
++    // Reads a Mach-O image's LC_SYMTAB, including non-exported (local) symbols that dlsym can't see.
++    // All addresses are file (unslid) addresses. Every offset and size read from the file is checked against the
++    // mapped length first, so a truncated or unexpected file yields no results instead of an access violation,
++    // which .NET can't catch.
++    internal static class MachOSymbolTable
++    {
++        private const uint MH_MAGIC_64 = 0xFEEDFACF;
++        private const uint FAT_MAGIC = 0xCAFEBABE;
++        private const uint LC_SYMTAB = 0x2;
++        private const uint LC_SEGMENT_64 = 0x19;
++        private const uint LC_FUNCTION_STARTS = 0x26;
++        private const int LinkeditDataCommandSize = 16;
++        private const int CPU_TYPE_ARM64 = 0x0100000C;
++        private const int CPU_TYPE_X86_64 = 0x01000007;
++        private const byte N_STAB = 0xE0;
++        private const byte N_TYPE = 0x0E;
++        private const byte N_SECT = 0x0E;
++        private const uint S_ATTR_PURE_INSTRUCTIONS = 0x80000000;
++        private const int MachHeader64Size = 32;
++        private const int LoadCommandSize = 8;
++        private const int SymtabCommandSize = 24;
++        private const int SegmentCommand64Size = 72;
++        private const int Section64Size = 80;
++        private const int Nlist64Size = 16;
++        private const int FatHeaderSize = 8;
++        private const int FatArchSize = 20;
++
++        // Looks up each mangled name (with its leading underscore) and returns the address of every one that
++        // is defined in a section. Names that aren't found are omitted.
++        internal static unsafe Dictionary<string, ulong> FindSymbols(string imagePath, ICollection<string> names)
++        {
++            var found = new Dictionary<string, ulong>();
++            var wanted = new List<(string Name, byte[] Bytes)>();
++            foreach (var name in names)
++                wanted.Add((name, Encoding.ASCII.GetBytes(name)));
++
++            ReadImage(imagePath, image =>
++            {
++                for (uint i = 0; i < image.SymbolCount && found.Count < wanted.Count; i++)
++                {
++                    byte* nlist = image.Symbols + (i * Nlist64Size);
++                    if (!IsDefinedInSection(nlist))
++                        continue;
++
++                    var name = image.GetName(nlist);
++                    foreach (var (wantedName, wantedBytes) in wanted)
++                    {
++                        if (name.SequenceEqual(wantedBytes))
++                        {
++                            found.TryAdd(wantedName, *(ulong*)(nlist + 8));
++                            break;
++                        }
++                    }
++                }
++            });
++
++            return found;
++        }
++
++        // Returns the sorted start addresses of every symbol in __TEXT's code sections, plus each section's start
++        // and end, so the distance from any code address to the next function boundary can be measured. Unity 6
++        // places IL2CPP's generated game code in its own __TEXT,il2cpp section, separate from the runtime's __text.
++        internal static unsafe ulong[] GetCodeBoundaries(string imagePath)
++        {
++            var boundaries = new List<ulong>();
++
++            ReadImage(imagePath, image =>
++            {
++                var codeSections = FindCodeSections(image);
++                if (codeSections.Count == 0)
++                    return;
++
++                var codeOrdinals = new bool[256];
++                foreach (var (ordinal, start, end) in codeSections)
++                {
++                    codeOrdinals[ordinal] = true;
++                    boundaries.Add(start);
++                    boundaries.Add(end);
++                }
++
++                for (uint i = 0; i < image.SymbolCount; i++)
++                {
++                    byte* nlist = image.Symbols + (i * Nlist64Size);
++                    if (IsDefinedInSection(nlist) && codeOrdinals[nlist[5]])
++                        boundaries.Add(*(ulong*)(nlist + 8));
++                }
++
++                // Stripped builds have no local symbols, but the linker still records where every function starts
++                AddFunctionStarts(image, boundaries);
++            });
++
++            boundaries.Sort();
++            return boundaries.ToArray();
++        }
++
++        // LC_FUNCTION_STARTS is a list of ULEB128 deltas, the first one relative to __TEXT's address
++        private static unsafe void AddFunctionStarts(MachOImage image, List<ulong> boundaries)
++        {
++            byte* command = FindLoadCommand(image.Header, image.CommandsEnd, LC_FUNCTION_STARTS, LinkeditDataCommandSize);
++            if (command == null || !TryGetTextAddress(image, out ulong address))
++                return;
++
++            uint offset = *(uint*)(command + 8);
++            uint size = *(uint*)(command + 12);
++            if (!FitsWithin(offset, size, image.Length))
++                return;
++
++            byte* data = image.Header + offset;
++            byte* end = data + size;
++            while (data < end)
++            {
++                ulong delta = 0;
++                int shift = 0;
++                byte b;
++                do
++                {
++                    b = *data++;
++                    if (shift < 64)
++                        delta |= (ulong)(b & 0x7F) << shift;
++                    shift += 7;
++                } while ((b & 0x80) != 0 && data < end);
++
++                if (delta == 0)
++                    break; // padding after the last entry
++
++                address += delta;
++                boundaries.Add(address);
++            }
++        }
++
++        private static unsafe bool TryGetTextAddress(MachOImage image, out ulong address)
++        {
++            address = 0;
++            uint ncmds = *(uint*)(image.Header + 16);
++            byte* cmd = image.Header + MachHeader64Size;
++            for (uint i = 0; i < ncmds && TryGetCommandSize(cmd, image.CommandsEnd, out uint cmdSize); i++)
++            {
++                if (*(uint*)cmd == LC_SEGMENT_64 && cmdSize >= SegmentCommand64Size && FixedName(cmd + 8) == "__TEXT")
++                {
++                    address = *(ulong*)(cmd + 24);
++                    return true;
++                }
++                cmd += cmdSize;
++            }
++            return false;
++        }
++
++        // Returns the name of a symbol defined at exactly this address, or null. Scans the whole table, so it's
++        // meant for diagnostics rather than hot paths
++        internal static unsafe string FindSymbolName(string imagePath, ulong address)
++        {
++            string found = null;
++
++            ReadImage(imagePath, image =>
++            {
++                for (uint i = 0; i < image.SymbolCount; i++)
++                {
++                    byte* nlist = image.Symbols + (i * Nlist64Size);
++                    if (!IsDefinedInSection(nlist) || *(ulong*)(nlist + 8) != address)
++                        continue;
++
++                    // Skip assembler-local labels such as ltmp0, which can share an address with the function
++                    var name = image.GetName(nlist);
++                    if (name.Length == 0 || name[0] == (byte)'l')
++                        continue;
++
++                    found = Encoding.ASCII.GetString(name);
++                    return;
++                }
++            });
++
++            return found;
++        }
++
++        // A validated view of one Mach-O image: its load commands and symbol table are known to lie within the mapping
++        private readonly unsafe struct MachOImage
++        {
++            public readonly byte* Header;
++            public readonly byte* CommandsEnd;
++            public readonly byte* Symbols;
++            public readonly uint SymbolCount;
++            public readonly ulong Length;
++            private readonly byte* _strings;
++            private readonly uint _stringsSize;
++
++            public MachOImage(byte* header, byte* commandsEnd, byte* symbols, uint symbolCount, byte* strings, uint stringsSize, ulong length)
++            {
++                Length = length;
++                Header = header;
++                CommandsEnd = commandsEnd;
++                Symbols = symbols;
++                SymbolCount = symbolCount;
++                _strings = strings;
++                _stringsSize = stringsSize;
++            }
++
++            // The symbol's name, cut at its terminator or at the end of the string table, whichever comes first
++            public ReadOnlySpan<byte> GetName(byte* nlist)
++            {
++                uint offset = *(uint*)nlist;
++                if (offset >= _stringsSize)
++                    return ReadOnlySpan<byte>.Empty;
++
++                var name = new ReadOnlySpan<byte>(_strings + offset, (int)(_stringsSize - offset));
++                int end = name.IndexOf((byte)0);
++                return end < 0 ? name : name.Slice(0, end);
++            }
++        }
++
++        private delegate void ImageReader(MachOImage image);
++
++        private static unsafe void ReadImage(string imagePath, ImageReader reader)
++        {
++            using var file = MemoryMappedFile.CreateFromFile(imagePath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
++            using var view = file.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
++
++            byte* mapping = null;
++            try
++            {
++                view.SafeMemoryMappedViewHandle.AcquirePointer(ref mapping);
++                byte* fileStart = mapping + view.PointerOffset;
++
++                if (TryOpenImage(fileStart, (ulong)view.Capacity, out MachOImage image))
++                    reader(image);
++            }
++            finally
++            {
++                if (mapping != null)
++                    view.SafeMemoryMappedViewHandle.ReleasePointer();
++            }
++        }
++
++        private static unsafe bool TryOpenImage(byte* fileStart, ulong fileLength, out MachOImage image)
++        {
++            image = default;
++            if (!TryFindSlice(fileStart, fileLength, out byte* header, out ulong length))
++                return false;
++
++            if (length < MachHeader64Size || *(uint*)header != MH_MAGIC_64)
++                return false;
++
++            ulong commandsSize = *(uint*)(header + 20);
++            if (commandsSize > length - MachHeader64Size)
++                return false;
++            byte* commandsEnd = header + MachHeader64Size + commandsSize;
++
++            byte* symtab = FindLoadCommand(header, commandsEnd, LC_SYMTAB, SymtabCommandSize);
++            if (symtab == null)
++                return false;
++
++            uint symbolsOffset = *(uint*)(symtab + 8);
++            uint symbolCount = *(uint*)(symtab + 12);
++            uint stringsOffset = *(uint*)(symtab + 16);
++            uint stringsSize = *(uint*)(symtab + 20);
++            if (!FitsWithin(symbolsOffset, (ulong)symbolCount * Nlist64Size, length) || !FitsWithin(stringsOffset, stringsSize, length))
++                return false;
++
++            image = new MachOImage(header, commandsEnd, header + symbolsOffset, symbolCount, header + stringsOffset, stringsSize, length);
++            return true;
++        }
++
++        private static bool FitsWithin(ulong offset, ulong size, ulong length)
++            => offset <= length && size <= length - offset;
++
++        private static unsafe bool IsDefinedInSection(byte* nlist)
++        {
++            byte type = nlist[4];
++            return (type & N_STAB) == 0 && (type & N_TYPE) == N_SECT;
++        }
++
++        // Walks the load commands, which are packed back to back after the header, stopping at any malformed one
++        private static unsafe byte* FindLoadCommand(byte* header, byte* commandsEnd, uint wantedCmd, int minimumSize)
++        {
++            uint ncmds = *(uint*)(header + 16);
++            byte* cmd = header + MachHeader64Size;
++            for (uint i = 0; i < ncmds && TryGetCommandSize(cmd, commandsEnd, out uint cmdSize); i++)
++            {
++                if (*(uint*)cmd == wantedCmd)
++                    return cmdSize >= minimumSize ? cmd : null;
++                cmd += cmdSize;
++            }
++            return null;
++        }
++
++        private static unsafe bool TryGetCommandSize(byte* cmd, byte* commandsEnd, out uint size)
++        {
++            size = 0;
++            if ((ulong)(commandsEnd - cmd) < LoadCommandSize)
++                return false;
++
++            size = *(uint*)(cmd + 4);
++            return size >= LoadCommandSize && size <= (ulong)(commandsEnd - cmd);
++        }
++
++        // Every __TEXT section that holds only instructions (__text, il2cpp, __stubs, ...). Section ordinals in
++        // nlist.n_sect are 1-based and count sections across all segments in load order
++        private static unsafe List<(byte Ordinal, ulong Start, ulong End)> FindCodeSections(MachOImage image)
++        {
++            var sections = new List<(byte, ulong, ulong)>();
++
++            uint ncmds = *(uint*)(image.Header + 16);
++            byte* cmd = image.Header + MachHeader64Size;
++            int sectionIndex = 0;
++            for (uint i = 0; i < ncmds && TryGetCommandSize(cmd, image.CommandsEnd, out uint cmdSize); i++)
++            {
++                if (*(uint*)cmd == LC_SEGMENT_64 && cmdSize >= SegmentCommand64Size)
++                {
++                    // Never read past this command, even if nsects claims more sections than it holds
++                    uint nsects = Math.Min(*(uint*)(cmd + 64), (cmdSize - SegmentCommand64Size) / Section64Size);
++                    for (uint s = 0; s < nsects; s++)
++                    {
++                        sectionIndex++;
++                        byte* section = cmd + SegmentCommand64Size + (s * Section64Size);
++                        uint flags = *(uint*)(section + 64);
++                        if (FixedName(section + 16) == "__TEXT" && (flags & S_ATTR_PURE_INSTRUCTIONS) != 0 && sectionIndex <= byte.MaxValue)
++                        {
++                            ulong start = *(ulong*)(section + 32);
++                            sections.Add(((byte)sectionIndex, start, start + *(ulong*)(section + 40)));
++                        }
++                    }
++                }
++                cmd += cmdSize;
++            }
++            return sections;
++        }
++
++        private static unsafe string FixedName(byte* name16)
++        {
++            int length = 0;
++            while (length < 16 && name16[length] != 0)
++                length++;
++            return Encoding.ASCII.GetString(name16, length);
++        }
++
++        // Finds the Mach-O image matching the running architecture, handling universal binaries
++        private static unsafe bool TryFindSlice(byte* fileStart, ulong fileLength, out byte* slice, out ulong sliceLength)
++        {
++            slice = null;
++            sliceLength = 0;
++            if (fileLength < 4)
++                return false;
++
++            if (*(uint*)fileStart == MH_MAGIC_64)
++            {
++                slice = fileStart;
++                sliceLength = fileLength;
++                return true;
++            }
++
++            if (fileLength < FatHeaderSize || ReadBigEndian(fileStart) != FAT_MAGIC)
++                return false;
++
++            int wantedCpu = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? CPU_TYPE_ARM64 : CPU_TYPE_X86_64;
++            uint archCount = ReadBigEndian(fileStart + 4);
++            for (uint i = 0; i < archCount; i++)
++            {
++                // fat_arch: cputype, cpusubtype, offset, size, align (all big-endian)
++                ulong archOffset = FatHeaderSize + ((ulong)i * FatArchSize);
++                if (!FitsWithin(archOffset, FatArchSize, fileLength))
++                    return false;
++
++                byte* arch = fileStart + archOffset;
++                if ((int)ReadBigEndian(arch) != wantedCpu)
++                    continue;
++
++                uint offset = ReadBigEndian(arch + 8);
++                uint size = ReadBigEndian(arch + 12);
++                if (!FitsWithin(offset, size, fileLength))
++                    return false;
++
++                slice = fileStart + offset;
++                sliceLength = size;
++                return true;
++            }
++
++            return false;
++        }
++
++        private static unsafe uint ReadBigEndian(byte* p)
++            => (uint)((p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3]);
++    }
++}
++#endif

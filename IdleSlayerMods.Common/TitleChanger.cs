@@ -39,7 +39,10 @@ public class TitleChanger : MonoBehaviour
         textMesh.fontSizeMin = 8;
         textMesh.fontSizeMax = 14;
 
-        rectTransform.anchoredPosition = new(-1132, 8);
+        // On the Mac this text has a 50 unit margin, which pushes the label off the left edge and over the game
+        // version. The game's WidescreenResizeUI resets the anchors, so only the position can be changed.
+        var x = Application.platform == RuntimePlatform.OSXPlayer ? -920 : -1132;
+        rectTransform.anchoredPosition = new(x, 8);
         rectTransform.sizeDelta = new(500, 50);
     }
 }
